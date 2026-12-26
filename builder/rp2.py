@@ -46,9 +46,6 @@ rp2_cmd = [
     f'-j {os.cpu_count()}',
     '-C',
     'lib/micropython/ports/rp2',
-    'LV_PORT=rp2',
-    'USER_C_MODULES=../../../../ext_mod/micropython.cmake',
-    'SECOND_BUILD=0'
 ]
 
 clean_cmd = []
@@ -57,29 +54,31 @@ submodules_cmd = []
 
 
 def build_commands(_, extra_args, __, lv_cflags, brd):
-    # rp2_cmd.extend(extra_args)
-
-    if lv_cflags:
-        rp2_cmd.insert(6, f'LV_CFLAGS="{lv_cflags}"')
+    base_cmd = rp2_cmd[:]
 
     if brd is not None:
-        if lv_cflags:
-            rp2_cmd.insert(7, f'BOARD={brd}')
-            if board_variant:
-                rp2_cmd.insert(8, f'BOARD_VARIANT={board_variant}')
-        else:
-            rp2_cmd.insert(6, f'BOARD={brd}')
-            if board_variant:
-                rp2_cmd.insert(7, f'BOARD_VARIANT={board_variant}')
+        base_cmd.append(f'BOARD={brd}')
+        if board_variant:
+            base_cmd.append(f'BOARD_VARIANT={board_variant}')
 
-    clean_cmd.extend(rp2_cmd[:])
+    clean_cmd.extend(base_cmd[:])
     clean_cmd[1] = 'clean'
 
-    compile_cmd.extend(rp2_cmd[:])
-    compile_cmd.pop(1)
-
-    submodules_cmd.extend(rp2_cmd[:])
+    # Keep USER_C_MODULES out of `make submodules` because ports/rp2 runs
+    # CMake during `submodules` before GEN_SCRIPT / lvgl bindings are ready.
+    submodules_cmd.extend(base_cmd[:])
     submodules_cmd[1] = 'submodules'
+
+    compile_cmd.extend(base_cmd[:])
+    compile_cmd.pop(1)
+    compile_cmd.extend([
+        'LV_PORT=rp2',
+        'USER_C_MODULES=../../../../ext_mod/micropython.cmake',
+        'SECOND_BUILD=0',
+    ])
+
+    if lv_cflags:
+        compile_cmd.append(f'LV_CFLAGS="{lv_cflags}"')
 
     return extra_args
 
@@ -88,7 +87,7 @@ def build_manifest(
     target, script_dir, lvgl_api, displays, indevs, expanders, imus, frozen_manifest
 ):
     update_mphalport(target)
-    
+
     manifest_path = 'lib/micropython/ports/rp2/boards/manifest.py'
 
     generate_manifest(
@@ -111,21 +110,13 @@ def clean():
 
 
 def submodules():
-    pico_dsk_path = os.path.abspath('lib/micropython/lib/pico-sdk')
+    pico_sdk_path = os.path.abspath('lib/micropython/lib/pico-sdk')
 
     if not os.path.exists(
-        os.path.join(pico_dsk_path, 'pico_sdk_init.cmake')
+        os.path.join(pico_sdk_path, 'pico_sdk_init.cmake')
     ):
         print()
-        print('collecting PICO-SDK')
-
-        ret_code, _ = spawn([
-            ['cd', pico_dsk_path],
-            ['git', 'submodule', 'update', '--init']
-        ])
-
-        if ret_code != 0:
-            sys.exit(ret_code)
+        print('collecting PICO-SDK and RP2 submodules')
 
         return_code, _ = spawn(submodules_cmd)
         if return_code != 0:
@@ -149,19 +140,26 @@ def compile(*args):  # NOQA
         )
 
     cmd_ = compile_cmd[:]
-    cmd_.extend(list(args))
+    for arg in args:
+        if isinstance(arg, str) and arg.startswith('GEN_SCRIPT='):
+            os.environ['GEN_SCRIPT'] = arg.split('=', 1)[1]
+        cmd_.append(arg)
 
     return_code, _ = spawn(cmd_, cmpl=True)
     if return_code != 0:
         sys.exit(return_code)
 
-    os.remove('build/lvgl_header.h')
+    lvgl_hdr = 'build/lvgl_header.h'
+    if os.path.exists(lvgl_hdr):
+        os.remove(lvgl_hdr)
 
     for f in os.listdir('build'):
         if f.startswith('lvgl'):
             continue
 
-        os.remove(os.path.join('build', f))
+        fp = os.path.join('build', f)
+        if os.path.isfile(fp):
+            os.remove(fp)
 
     if board_variant:
         src = (
