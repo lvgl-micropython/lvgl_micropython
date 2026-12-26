@@ -1,6 +1,5 @@
 // Copyright (c) 2024 - 2025 Kevin G. Schlosser
 
-
 /* includes */
 // local includes
 #include "lcd_types.h"
@@ -9,11 +8,9 @@
 #include "../../../micropy_updates/common/mp_spi_common.h"
 
 // micropython includes
-// #if defined(STM32_HAL_H) || defined(MICROPY_PY_NRF)
-//     #include "spi.h"
-// #else
 #include "py/obj.h"
 #include "py/runtime.h"
+#include "extmod/modmachine.h"
 
 // stdlib includes
 #include <string.h>
@@ -37,42 +34,10 @@
        #include "modules/machine/spi.h"
     #endif
 
-    /*
-    typedef enum _mp_spi_state_t {
-        MP_SPI_STATE_STOPPED,
-        MP_SPI_STATE_STARTED,
-        MP_SPI_STATE_SENDING
-    } mp_spi_state_t;
-
-    typedef struct _machine_hw_spi_bus_obj_t {
-        uint8_t host;
-        mp_obj_t sck;
-        mp_obj_t mosi;
-        mp_obj_t miso;
-        int16_t active_devices;
-        mp_spi_state_t state;
-        void *user_data;
-    } machine_hw_spi_bus_obj_t;
-
-
-    typedef struct _machine_hw_spi_obj_t {
-        mp_obj_base_t base;
-        uint32_t baudrate;
-        uint8_t polarity;
-        uint8_t phase;
-        uint8_t bits;
-        uint8_t firstbit;
-        mp_obj_t cs;
-        machine_hw_spi_bus_obj_t *spi_bus;
-        void *user_data;
-    } machine_hw_spi_obj_t;
-
-    */
-
     /* macros */
-    #define CS_ON() { if (self->panel_io_config.cs_gpio != mp_const_none) mp_hal_pin_write((mp_hal_pin_obj_t)mp_hal_get_pin_obj(self->panel_io_config.cs_gpio), self->panel_io_config.flags.cs_high_active); }
+    #define CS_ON()  { if (self->panel_io_config.cs_gpio != mp_const_none) mp_hal_pin_write((mp_hal_pin_obj_t)mp_hal_get_pin_obj(self->panel_io_config.cs_gpio), self->panel_io_config.flags.cs_high_active); }
     #define CS_OFF() { if (self->panel_io_config.cs_gpio != mp_const_none) mp_hal_pin_write((mp_hal_pin_obj_t)mp_hal_get_pin_obj(self->panel_io_config.cs_gpio), !self->panel_io_config.flags.cs_high_active); }
-    #define DC_CMD() { mp_hal_pin_write(self->panel_io_config.dc_gpio, self->panel_io_config.flags.dc_low_on_data); }
+    #define DC_CMD()  { mp_hal_pin_write(self->panel_io_config.dc_gpio, self->panel_io_config.flags.dc_low_on_data); }
     #define DC_DATA() { mp_hal_pin_write(self->panel_io_config.dc_gpio, !self->panel_io_config.flags.dc_low_on_data); }
     /* end macros */
 
@@ -94,6 +59,8 @@
     /* function definitions */
     static mp_obj_t mp_lcd_spi_bus_make_new(const mp_obj_type_t *type, size_t n_args, size_t n_kw, const mp_obj_t *all_args)
     {
+        LCD_UNUSED(type);
+
         enum {
             ARG_spi_bus,
             ARG_dc,
@@ -103,7 +70,10 @@
             ARG_sio_mode,
             ARG_lsb_first,
             ARG_cs_high_active,
-            ARG_spi_mode
+            ARG_spi_mode,
+            ARG_dual,
+            ARG_quad,
+            ARG_octal
         };
 
         const mp_arg_t make_new_args[] = {
@@ -116,6 +86,9 @@
             { MP_QSTR_lsb_first,        MP_ARG_BOOL | MP_ARG_KW_ONLY, { .u_bool = false   } },
             { MP_QSTR_cs_high_active,   MP_ARG_BOOL | MP_ARG_KW_ONLY, { .u_bool = false   } },
             { MP_QSTR_spi_mode,         MP_ARG_INT  | MP_ARG_KW_ONLY, { .u_int = 0        } },
+            { MP_QSTR_dual,             MP_ARG_BOOL | MP_ARG_KW_ONLY, { .u_bool = false   } },
+            { MP_QSTR_quad,             MP_ARG_BOOL | MP_ARG_KW_ONLY, { .u_bool = false   } },
+            { MP_QSTR_octal,            MP_ARG_BOOL | MP_ARG_KW_ONLY, { .u_bool = false   } },
         };
 
         mp_arg_val_t args[MP_ARRAY_SIZE(make_new_args)];
@@ -128,28 +101,30 @@
             args
         );
 
+        if (mp_obj_get_type(args[ARG_spi_bus].u_obj) != &mp_machine_hw_spi_bus_type) {
+            mp_raise_TypeError(MP_ERROR_TEXT("expecting a machine.SPI.Bus object"));
+        }
+
         // create new object
         mp_lcd_spi_bus_obj_t *self = m_new_obj(mp_lcd_spi_bus_obj_t);
+        memset(self, 0, sizeof(mp_lcd_spi_bus_obj_t));
         self->base.type = &mp_lcd_spi_bus_type;
 
-        self->spi_bus = (machine_hw_spi_device_obj_t *)MP_OBJ_TO_PTR(args[ARG_spi_bus].u_obj);
+        self->spi_bus = (mp_machine_hw_spi_bus_obj_t *)MP_OBJ_TO_PTR(args[ARG_spi_bus].u_obj);
 
     #if !defined(IDF_VER)
         self->callback = mp_const_none;
-
+        self->bus_handle = NULL;
         self->freq = (uint32_t)args[ARG_freq].u_int;
+        self->spi_mode = (uint8_t)args[ARG_spi_mode].u_int;
+        self->firstbit = args[ARG_lsb_first].u_bool ? MICROPY_PY_MACHINE_SPI_LSB : MICROPY_PY_MACHINE_SPI_MSB;
+        self->host = (int)self->spi_bus->host;
 
-        if (args[ARG_lsb_first].u_bool) {
-            self->firstbit = 1;
-        } else {
-            self->firstbit = 0;
+        mp_obj_t cs_obj = args[ARG_cs].u_obj;
+        if (cs_obj != mp_const_none && mp_obj_is_int(cs_obj) && mp_obj_get_int(cs_obj) < 0) {
+            cs_obj = mp_const_none;
         }
-
-        self->callback = mp_const_none;
-
-        self->host = (int)self->spi_bus->spi_bus->host;
-
-        self->panel_io_config.cs_gpio = args[ARG_cs].u_obj;
+        self->panel_io_config.cs_gpio = cs_obj;
         self->panel_io_config.dc_gpio = (mp_hal_pin_obj_t)mp_hal_get_pin_obj(args[ARG_dc].u_obj);
         self->panel_io_config.flags.dc_low_on_data = args[ARG_dc_low_on_data].u_bool;
         self->panel_io_config.flags.lsb_first = args[ARG_lsb_first].u_bool;
@@ -178,16 +153,26 @@
 
     mp_lcd_err_t s_spi_del(mp_obj_t obj)
     {
-        LCD_UNUSED(obj);
+        mp_lcd_spi_bus_obj_t *self = MP_OBJ_TO_PTR(obj);
+        if (self->bus_handle != NULL) {
+            const mp_machine_spi_p_t *spi_p = (const mp_machine_spi_p_t *)MP_OBJ_TYPE_GET_SLOT(self->bus_handle->type, protocol);
+            if (spi_p != NULL && spi_p->deinit != NULL) {
+                spi_p->deinit(self->bus_handle);
+            }
+            self->bus_handle = NULL;
+        }
         return LCD_OK;
     }
 
 
     mp_lcd_err_t s_spi_init(mp_obj_t obj, uint16_t width, uint16_t height, uint8_t bpp, uint32_t buffer_size, bool rgb565_byte_swap, uint8_t cmd_bits, uint8_t param_bits)
     {
-        LCD_UNUSED(rgb565_byte_swap);
+        LCD_UNUSED(width);
+        LCD_UNUSED(height);
+        LCD_UNUSED(buffer_size);
 
         mp_lcd_spi_bus_obj_t *self = MP_OBJ_TO_PTR(obj);
+        self->rgb565_byte_swap = (bpp == 16) && rgb565_byte_swap;
 
         uint8_t bits;
 
@@ -206,28 +191,30 @@
             self->send_param = send_param_8;
         }
 
-        mp_obj_base_t *spi;
-        mp_obj_t spi_args[12];
+        mp_obj_t spi_args[14];
+        spi_args[0]  = MP_ROM_QSTR(MP_QSTR_spi_bus);
+        spi_args[1]  = MP_OBJ_FROM_PTR(self->spi_bus);
+        spi_args[2]  = MP_ROM_QSTR(MP_QSTR_freq);
+        spi_args[3]  = mp_obj_new_int_from_uint(self->freq);
+        spi_args[4]  = MP_ROM_QSTR(MP_QSTR_cs);
+        spi_args[5]  = mp_obj_new_int(-1);
+        spi_args[6]  = MP_ROM_QSTR(MP_QSTR_polarity);
+        spi_args[7]  = mp_obj_new_int((self->spi_mode >> 1) & 1);
+        spi_args[8]  = MP_ROM_QSTR(MP_QSTR_phase);
+        spi_args[9]  = mp_obj_new_int(self->spi_mode & 1);
+        spi_args[10] = MP_ROM_QSTR(MP_QSTR_bits);
+        spi_args[11] = mp_obj_new_int_from_uint(bits);
+        spi_args[12] = MP_ROM_QSTR(MP_QSTR_firstbit);
+        spi_args[13] = mp_obj_new_int_from_uint(self->firstbit);
 
-
-        spi_args[0] = mp_obj_new_int(self->host);
-        spi_args[1] = mp_obj_new_int_from_uint(self->freq);
-        spi_args[2] = MP_ROM_QSTR(MP_QSTR_bits);
-        spi_args[3] = mp_obj_new_int_from_uint(bits);
-        spi_args[4] = MP_ROM_QSTR(MP_QSTR_firstbit);
-        spi_args[5] = mp_obj_new_int_from_uint(self->firstbit);
-        spi_args[6] = MP_ROM_QSTR(MP_QSTR_sck);
-        spi_args[7] = self->spi_bus->spi_bus->sck;
-        spi_args[8] = MP_ROM_QSTR(MP_QSTR_mosi);
-        spi_args[9] = self->spi_bus->spi_bus->mosi;
-        spi_args[10] = MP_ROM_QSTR(MP_QSTR_miso);
-        spi_args[11] = self->spi_bus->spi_bus->miso;
-
-
-        spi = MP_OBJ_TO_PTR(MP_OBJ_TYPE_GET_SLOT(&machine_spi_type, make_new)((mp_obj_t)&machine_spi_type, 2, 5, spi_args));
+        mp_obj_base_t *spi = MP_OBJ_TO_PTR(
+            MP_OBJ_TYPE_GET_SLOT(&mp_machine_hw_spi_device_type, make_new)(
+                &mp_machine_hw_spi_device_type, 0, 7, spi_args
+            )
+        );
 
         self->bus_handle = spi;
-        self->panel_io_config.spi_transfer = ((mp_machine_spi_p_t *)MP_OBJ_TYPE_GET_SLOT(spi->type, protocol))->transfer;
+        self->panel_io_config.spi_transfer = ((const mp_machine_spi_p_t *)MP_OBJ_TYPE_GET_SLOT(spi->type, protocol))->transfer;
 
         return LCD_OK;
     }
@@ -249,7 +236,7 @@
 
         self->send_cmd(self, lcd_cmd);
         self->panel_io_config.spi_transfer(
-            self->bus_handle, param_size, NULL, (uint8_t *) param);
+            self->bus_handle, param_size, NULL, (uint8_t *)param);
 
         CS_OFF();
         return LCD_OK;
@@ -292,15 +279,6 @@
 
         CS_OFF();
 
-        // we are calling the callback function manually if one has been supplied.
-        // This is done so the user is able to do work that needs to be done after
-        // a buffer has finished being transfered. Since we are not using DMA transfers
-        // the call to send the spi data is going to be blocking so we need to manually
-        // make this call. This will also stop the blocking that takes place if no
-        // callback is supplied. With the ESP32 this function gets called by the
-        // interfaces built into the esp-idf so we need to block until that transfer
-        // has completed if no callback is supplied. Instead of changing all of the
-        // mechanics of doing that it is just easier to call the function manually.
         bus_trans_done_cb(&self->panel_io_handle, NULL, self);
 
         return LCD_OK;
@@ -308,21 +286,16 @@
 
     mp_obj_t s_spi_bus_get_host(mp_obj_t obj)
     {
-        mp_lcd_spi_bus_obj_t *self = (mp_lcd_spi_bus_obj_t *)obj;
+        mp_lcd_spi_bus_obj_t *self = MP_OBJ_TO_PTR(obj);
         return mp_obj_new_int(self->host);
     }
 
     MP_DEFINE_CONST_FUN_OBJ_1(s_spi_bus_get_host_obj, s_spi_bus_get_host);
 
-    /* sending functions
-     * These functions are here so a constant checking of the bit depth doesn't
-     * need to be done. The functions gets stored in a structure according to the
-     * bit depth the user has supplied.
-    */
     void send_param_16(mp_lcd_spi_bus_obj_t *self, void *param, size_t param_size)
     {
         self->panel_io_config.spi_transfer(
-            self->bus_handle, param_size * 2, (const uint8_t *) param, NULL
+            self->bus_handle, param_size * 2, (const uint8_t *)param, NULL
         );
     }
 
@@ -330,7 +303,7 @@
     void send_param_8(mp_lcd_spi_bus_obj_t *self, void *param, size_t param_size)
     {
         self->panel_io_config.spi_transfer(
-            self->bus_handle, param_size, (const uint8_t *) param, NULL
+            self->bus_handle, param_size, (const uint8_t *)param, NULL
         );
     }
 
@@ -342,7 +315,7 @@
         if (lcd_cmd >= 0x00) {
             self->panel_io_config.spi_transfer(
                 self->bus_handle, 2,
-                (const uint8_t []){ (uint8_t) ((lcd_cmd >> 8) & 0xFF), (uint8_t) (lcd_cmd & 0xFF) }, NULL
+                (const uint8_t []){ (uint8_t)((lcd_cmd >> 8) & 0xFF), (uint8_t)(lcd_cmd & 0xFF) }, NULL
             );
         }
 
@@ -357,17 +330,13 @@
         if (lcd_cmd >= 0x00) {
             self->panel_io_config.spi_transfer(
                 self->bus_handle, 1,
-                (const uint8_t []){ (uint8_t) (lcd_cmd & 0xFF) }, NULL
+                (const uint8_t []){ (uint8_t)(lcd_cmd & 0xFF) }, NULL
             );
         }
 
         DC_DATA();
-
     }
-    /* end sending functions */
-
     /* end function definitions */
-
 
 #endif
 
@@ -389,13 +358,10 @@ static const mp_rom_map_elem_t mp_lcd_spi_bus_locals_dict_table[] = {
 
 static MP_DEFINE_CONST_DICT(mp_lcd_spi_bus_locals_dict, mp_lcd_spi_bus_locals_dict_table);
 
-/* create micropython class */
-/* create micropython class */
 MP_DEFINE_CONST_OBJ_TYPE(
     mp_lcd_spi_bus_type,
-    MP_QSTR_SPI_Bus,
+    MP_QSTR_SPIBus,
     MP_TYPE_FLAG_NONE,
     make_new, mp_lcd_spi_bus_make_new,
     locals_dict, (mp_obj_dict_t *)&mp_lcd_spi_bus_locals_dict
 );
-/* end create micropython class */
